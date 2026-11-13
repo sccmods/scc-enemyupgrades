@@ -90,6 +90,8 @@ const Sig kSigs[] = {
     {0x0053F543, "57 8B F1 E8 ?? ?? ?? ?? BB 00 00 10 00 85 5F 64", "GiveTo body"},
     {0x0053F587, "8B 46 7C 85 C0 74 1B 85 58 64 74 16 8B CE E8 52 F4 FF FF", "GiveTo player upgrade test"},
     {FN_SpawnUpgrade, "55 8B EC 8B 45 08 83 EC 0C 53 8B D9 8B 8B 94 0D", "spawn upgrade at index"},
+    {0x0053ECC8, "8B CB E8 3B FF FF FF EB 02 33 C0", "spawn upgrade: attach call"},
+    {0x0053EC0A, "56 8B 74 24 08 57 56 8B F9 E8 5A EA FF FF 83 F8 FF", "attach upgrade"},
     {0x0053E5CA, "8B 43 7C 85 78 68 0F 85 C1 00 00 00 E8 0A F4 FF FF", "NPC shooter test"},
     {0x0053E697, "FF 75 0C 05 94 00 00 00 50 E8 BA F2 EE FF", "NPC damage table path"},
     {FN_SessionGetInt, "8B 41 28 85 C0 74 18 8B 40 5C 8B 4C 24 04", "Session::GetInt"},
@@ -153,11 +155,11 @@ void ParseOrder(const char* s) {
 
 void LoadConfig() {
     g_cfg.enabled = GetPrivateProfileIntA("Upgrades", "Enabled", 1, g_ini) != 0;
-    g_cfg.first = Clamp(ReadFloat("Upgrades", "FirstMission", 0.0f), 0.0f, 9.0f);
-    g_cfg.last = Clamp(ReadFloat("Upgrades", "LastMission", 4.0f), 0.0f, 9.0f);
-    g_cfg.other = Clamp(ReadFloat("Upgrades", "OtherMaps", 2.0f), 0.0f, 9.0f);
+    g_cfg.first = Clamp(ReadFloat("Upgrades", "FirstMission", 0.0f), 0.0f, 3.0f);
+    g_cfg.last = Clamp(ReadFloat("Upgrades", "LastMission", 4.0f), 0.0f, 3.0f);
+    g_cfg.other = Clamp(ReadFloat("Upgrades", "OtherMaps", 2.0f), 0.0f, 3.0f);
     g_cfg.lateBonus = static_cast<int>(GetPrivateProfileIntA("Upgrades", "LateBonus", 1, g_ini));
-    if (g_cfg.lateBonus < 0 || g_cfg.lateBonus > 9) g_cfg.lateBonus = g_cfg.lateBonus < 0 ? 0 : 9;
+    if (g_cfg.lateBonus < 0 || g_cfg.lateBonus > 3) g_cfg.lateBonus = g_cfg.lateBonus < 0 ? 0 : 3;
     g_cfg.lateAfter = Clamp(ReadFloat("Upgrades", "LateAfter", 90.0f), 0.0f, 3600.0f);
     char order[256];
     GetPrivateProfileStringA("Upgrades", "Order", "Laser Magazine Reflex Ammo Stock Scope Suppressor", order,
@@ -290,6 +292,19 @@ bool HasKind(BYTE* w, int kind) {
 }
 
 using SpawnUpgradeFn = int(__fastcall*)(BYTE* w, void*, int index);
+using AttachFn = int(__fastcall*)(BYTE* w, void*, BYTE* upgrade);
+constexpr DWORD FN_Attach = 0x0053EC0A;
+constexpr DWORD CALL_Attach = 0x0053ECCA;       // in 0x53EC45: E8 -> 0x53EC0A(spawned actor)
+
+// 0x53EC45 passes SpawnActor's result straight to the attach, which reads it (+0x24) unchecked: a
+// failed spawn would crash. Retail never checks; this guards the player's path as well.
+int __fastcall Hook_Attach(BYTE* w, void*, BYTE* upgrade) {
+    if (!upgrade) {
+        Log("attachment spawn failed on %p: skipped", w);
+        return 0;
+    }
+    return reinterpret_cast<AttachFn>(FN_Attach)(w, nullptr, upgrade);
+}
 const SpawnUpgradeFn SpawnUpgrade = reinterpret_cast<SpawnUpgradeFn>(FN_SpawnUpgrade);
 
 // ---------------------------------------------------------------------------------------------
@@ -538,18 +553,26 @@ void UpgradeGuardGun(BYTE* w, BYTE* guard) {
     if (want <= 0) return;
 
     char added[160] = "";
-    int got = 0;
+    int got = 0, cap = 0;
+    const char* skip = nullptr;
     __try {
+        // 0x53EC45 indexes the slot array (+0xDA0, +0xDA4 slots) by the supported-list index without a
+        // bounds check, and 0x53EC0A finds the slot by class over +0xDA4. Only call it when both lists
+        // line up and the slot is empty: then the attach can't miss a slot and leave a stray actor.
         int n = I32(w, W_SupportedCount);
         BYTE* sup = PTR(w, W_Supported);
-        if (n <= 0 || n > 64 || !sup) return;
+        DWORD* slots = reinterpret_cast<DWORD*>(PTR(w, W_Upgrades));
+        if (n <= 0 || n > 64 || !sup) skip = "no supported list";
+        else if (I32(w, W_UpgradeCount) != n || !slots) skip = "slots not ready";
+        cap = skip ? 0 : n - AttachedCount(w);
+        if (want > cap) want = cap;  // a gun takes one of each supported attachment, no more
         for (int o = 0; o < g_cfg.orderCount && got < want; ++o) {
             int kind = g_cfg.order[o];
-            if (HasKind(w, kind)) continue;
+            if (HasKind(w, kind)) continue;  // one per kind: never two sights or two ammo types
             for (int i = 0; i < n; ++i) {
                 BYTE* cls = PTR(sup, 4 * i);
-                if (!cls || KindOf(PTR(cls, CLS_Default)) != kind) continue;
-                if (!SpawnUpgrade(w, nullptr, i)) continue;
+                if (!cls || slots[i] || KindOf(PTR(cls, CLS_Default)) != kind) continue;
+                if (!SpawnUpgrade(w, nullptr, i) || !slots[i]) continue;
                 ++got;
                 if (added[0]) strcat_s(added, ", ");
                 char nm[64];
@@ -566,8 +589,8 @@ void UpgradeGuardGun(BYTE* w, BYTE* guard) {
     if (g_cfg.log) {
         char gun[64];
         ShortName(w, gun, sizeof(gun));
-        Log("guard #%lu %s (t=%.0f%s): %d of %d -> %s", index, gun, now, late ? ", late" : "", got, want,
-            got ? added : "none supported");
+        Log("guard #%lu %s (t=%.0f%s): %d of %d (gun takes %d) -> %s", index, gun, now, late ? ", late" : "",
+            got, want, cap, skip ? skip : got ? added : "none in Order");
     }
 }
 
@@ -639,6 +662,15 @@ __declspec(naked) void Stub_DamagePath() {
     }
 }
 
+bool RedirectCall(DWORD at, DWORD expectTarget, void* to) {
+    if (*reinterpret_cast<BYTE*>(at) != 0xE8) return false;
+    DWORD target = at + 5 + *reinterpret_cast<DWORD*>(at + 1);
+    if (target != expectTarget) return false;
+    BYTE code[5] = {0xE8};
+    *reinterpret_cast<DWORD*>(code + 1) = reinterpret_cast<DWORD>(to) - (at + 5);
+    return WriteCode(at, code, 5);
+}
+
 // GiveTo entry: move the prologue to a trampoline, or chain onto another module's jmp there.
 bool HookGiveTo() {
     BYTE* at = reinterpret_cast<BYTE*>(FN_GiveTo);
@@ -678,6 +710,10 @@ bool Install() {
     g_sessionOk &= CheckBytes(0x007C5C25, "8B 0D B8 DF 42 01");
     if (!ok) return false;
     if (!HookGiveTo()) return false;
+    if (!RedirectCall(CALL_Attach, FN_Attach, reinterpret_cast<void*>(&Hook_Attach))) {
+        Log("Attach call at %08lX already changed: guards' guns left alone", CALL_Attach);
+        return false;
+    }
     BYTE jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
     *reinterpret_cast<DWORD*>(jmp + 1) = reinterpret_cast<DWORD>(&Stub_DamagePath) - (JNE_NpcDamage + 5);
     if (!WriteCode(JNE_NpcDamage, jmp, sizeof(jmp))) Log("NPC damage path not patched: PlayerDamage is off");
