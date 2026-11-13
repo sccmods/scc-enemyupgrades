@@ -1,0 +1,722 @@
+// ConvictionEnemyUpgrades - Ultimate ASI Loader plugin for Splinter Cell: Conviction (PC, Conviction_game.exe 1.04).
+//
+// Guards' guns get weapon attachments, more of them the further you are in the campaign. In retail only
+// the player's guns ever get attachments: GiveTo applies the P.E.C. profile for a player owner and does
+// nothing for an NPC. With this plugin:
+//   - Every gun the game gives a guard gets N attachments from its own supported list (weapontuning.ini
+//     m_SupportedUpgrades), picked in the INI's Order. N goes from FirstMission (story map 01) to
+//     LastMission (map 11); co-op story maps C01..C05 ramp the same way; other maps use OtherMaps. The
+//     fraction gives the chance of one more (1.4 = 60 % get 1, 40 % get 2).
+//   - Guards that arrive later than LateAfter seconds into a level (reinforcements, later areas) get
+//     LateBonus more.
+//   - Guards' bullets use the player's gun damage (PlayerDamage=1): the gun's ammo damage with its range
+//     falloff, so hollow-point ammo hits harder and scopes / match-grade ammo reach further, as for you.
+//     Retail NPC damage comes from m_NPCBulletDamage* (weapontuning_npc) and ignores attachments.
+//   - Suppressor, laser sight and extended magazine work through the game's own code.
+//   - A gun taken off a guard keeps the guard's attachments (GiveTo reattaches existing instances).
+//
+// How the game does it (Conviction_game.exe, image base 0x400000; thiscall, ecx = the weapon):
+//   0x53F53C  ABasicWeapon::GiveTo(pawn), ret 4. Entry hooked (7-byte prologue moved to a trampoline,
+//             or chained onto another module's jmp). The guard's gun is upgraded after the original.
+//   0x53EC45  Spawn the supported upgrade at index (level +0x134 vtable +0xA4) and attach it (0x53EC0A:
+//             slot +0xDA0, mesh 0x53D6AD, upgrade vtable +0x6CC on-attach). Returns 0 if not attached.
+//   +0xD90/+0xD94 supported upgrade classes; class +0x1C0 = default object (its RTTI name = the class).
+//   0x53E593  Bullet damage (ebx = weapon). 0x53E5CA tests the shooter for AI (pawn +0x68 & 0x14000):
+//             AI -> 0x53E697 (weapon vtable +0x6EC(distance), the NPC table); else 0x53E5D6, the player
+//             formula (0x53D9E5 range, 0x53D8F5 ammo damage, +0x850 scale; weapon fields only). The jne
+//             at 0x53E5D0 is redirected: a guard's gun takes the player formula. Only the amount
+//             changes; the damage type later still sees the AI shooter.
+//
+// Co-op / online: attachments change damage, so in a networked session the plugin is off unless
+// [Upgrades] Coop=1 (Conviction.Sync gives the guest the host's settings). Every choice comes from the
+// simulation: the session's map name, the order of guard gives in the level and level time (LevelInfo
+// TimeSeconds); never the PC clock or RNG. Its own INI watcher is off while networked.
+//
+// Every address is checked against its expected bytes first; on any mismatch nothing is patched.
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "scc.h"
+
+using scc::g_log;
+using scc::g_ini;
+using scc::IsGameProcess;
+using scc::OpenLog;
+using scc::Log;
+using scc::IniTime;
+using scc::CheckBytes;
+using scc::ReadFloat;
+using scc::WriteCode;
+
+namespace {
+
+// ---------------------------------------------------------------------------------------------
+// Game addresses
+// ---------------------------------------------------------------------------------------------
+constexpr DWORD FN_GiveTo = 0x0053F53C;
+constexpr DWORD FN_GiveToBody = 0x0053F543;     // after the 7-byte prologue
+constexpr DWORD FN_SpawnUpgrade = 0x0053EC45;
+constexpr DWORD JNE_NpcDamage = 0x0053E5D0;    // 0F 85 -> 0x53E697 (NPC table)
+constexpr DWORD G_NetSession = 0x0142DFC4;      // != 0: networked lockstep session
+constexpr DWORD VA_Session = 0x0142DFB8;        // Session* g_pSession
+constexpr DWORD FN_SessionGetInt = 0x00845154;  // int __thiscall Session::GetInt(int idx); 0 = map id
+constexpr DWORD FN_MapList = 0x004ED6C8;        // MapList* __cdecl() (singleton)
+constexpr DWORD FN_MapListFind = 0x008554CB;    // MapEntry* __thiscall(MapList*, int id)
+constexpr DWORD MAP_Name = 0x44;                // FString {char* data, int num, int max}
+
+constexpr DWORD W_Owner = 0x7C;
+constexpr DWORD W_Supported = 0xD90;
+constexpr DWORD W_SupportedCount = 0xD94;
+constexpr DWORD W_Upgrades = 0xDA0;
+constexpr DWORD W_UpgradeCount = 0xDA4;
+constexpr DWORD CLS_Default = 0x1C0;
+constexpr DWORD A_Flags64 = 0x64;               // bit 0x100000: player pawn
+constexpr DWORD A_Flags68 = 0x68;               // & 0x14000: AI pawn
+constexpr DWORD A_Level = 0x130;                // actor -> LevelInfo
+constexpr DWORD LI_TimeSeconds = 0x688;         // float, level time (the same on both co-op PCs)
+
+const BYTE kGivePrologue[7] = {0x53, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x10};
+
+struct Sig {
+    DWORD va;
+    const char* hex;
+    const char* what;
+};
+const Sig kSigs[] = {
+    {0x0053F543, "57 8B F1 E8 ?? ?? ?? ?? BB 00 00 10 00 85 5F 64", "GiveTo body"},
+    {0x0053F587, "8B 46 7C 85 C0 74 1B 85 58 64 74 16 8B CE E8 52 F4 FF FF", "GiveTo player upgrade test"},
+    {FN_SpawnUpgrade, "55 8B EC 8B 45 08 83 EC 0C 53 8B D9 8B 8B 94 0D", "spawn upgrade at index"},
+    {0x0053E5CA, "8B 43 7C 85 78 68 0F 85 C1 00 00 00 E8 0A F4 FF FF", "NPC shooter test"},
+    {0x0053E697, "FF 75 0C 05 94 00 00 00 50 E8 BA F2 EE FF", "NPC damage table path"},
+    {FN_SessionGetInt, "8B 41 28 85 C0 74 18 8B 40 5C 8B 4C 24 04", "Session::GetInt"},
+    {FN_MapList, "83 3D 40 EC 41 01 00 75 37", "map list singleton"},
+    {FN_MapListFind, "55 8B EC 51 53 56 8B F1 57 8B 7E 08", "map list find by id"},
+};
+
+// ---------------------------------------------------------------------------------------------
+// Attachment kinds (RTTI class names of the upgrade default objects)
+// ---------------------------------------------------------------------------------------------
+enum Kind { kLaser, kAmmo, kMagazine, kReflex, kStock, kScope, kSuppressor, kKinds };
+struct KindDef {
+    const char* key;      // name in [Upgrades] Order
+    const char* cls[2];   // RTTI names (".?AV" stripped, before "@@")
+};
+const KindDef kKindDefs[kKinds] = {
+    {"Laser", {"ALaserSight", nullptr}},
+    {"Ammo", {"AHollowPointAmmo", "AMatchGradeAmmo"}},
+    {"Magazine", {"AExtendedMagazine", nullptr}},
+    {"Reflex", {"AReflexSight", "APistolReflexSight"}},
+    {"Stock", {"AGunStock", nullptr}},
+    {"Scope", {"AScope2X", "AScope4X"}},
+    {"Suppressor", {"ASuppressor", nullptr}},
+};
+
+// ---------------------------------------------------------------------------------------------
+// Config / log
+// ---------------------------------------------------------------------------------------------
+struct Config {
+    bool enabled = true;
+    float first = 0.0f, last = 4.0f, other = 2.0f;
+    int lateBonus = 1;
+    float lateAfter = 90.0f;
+    int order[kKinds] = {};
+    int orderCount = 0;
+    bool playerDamage = true;
+    bool coop = false;
+    bool log = true;
+};
+Config g_cfg;
+char g_dir[MAX_PATH];
+FILETIME g_iniTime = {};
+DWORD g_lastIniCheck = 0;
+
+float Clamp(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+void ParseOrder(const char* s) {
+    g_cfg.orderCount = 0;
+    char buf[256];
+    strncpy_s(buf, s, _TRUNCATE);
+    char* ctx = nullptr;
+    for (char* t = strtok_s(buf, " ,;\t", &ctx); t; t = strtok_s(nullptr, " ,;\t", &ctx)) {
+        for (int k = 0; k < kKinds; ++k) {
+            if (_stricmp(t, kKindDefs[k].key) != 0) continue;
+            bool dup = false;
+            for (int i = 0; i < g_cfg.orderCount; ++i) dup |= g_cfg.order[i] == k;
+            if (!dup) g_cfg.order[g_cfg.orderCount++] = k;
+        }
+    }
+}
+
+void LoadConfig() {
+    g_cfg.enabled = GetPrivateProfileIntA("Upgrades", "Enabled", 1, g_ini) != 0;
+    g_cfg.first = Clamp(ReadFloat("Upgrades", "FirstMission", 0.0f), 0.0f, 9.0f);
+    g_cfg.last = Clamp(ReadFloat("Upgrades", "LastMission", 4.0f), 0.0f, 9.0f);
+    g_cfg.other = Clamp(ReadFloat("Upgrades", "OtherMaps", 2.0f), 0.0f, 9.0f);
+    g_cfg.lateBonus = static_cast<int>(GetPrivateProfileIntA("Upgrades", "LateBonus", 1, g_ini));
+    if (g_cfg.lateBonus < 0 || g_cfg.lateBonus > 9) g_cfg.lateBonus = g_cfg.lateBonus < 0 ? 0 : 9;
+    g_cfg.lateAfter = Clamp(ReadFloat("Upgrades", "LateAfter", 90.0f), 0.0f, 3600.0f);
+    char order[256];
+    GetPrivateProfileStringA("Upgrades", "Order", "Laser Magazine Reflex Ammo Stock Scope Suppressor", order,
+                             sizeof(order), g_ini);
+    ParseOrder(order);
+    g_cfg.playerDamage = GetPrivateProfileIntA("Upgrades", "PlayerDamage", 1, g_ini) != 0;
+    g_cfg.coop = GetPrivateProfileIntA("Upgrades", "Coop", 0, g_ini) != 0;
+    g_cfg.log = GetPrivateProfileIntA("Upgrades", "Log", 1, g_ini) != 0;
+}
+
+void LogConfig(const char* what) {
+    char order[128] = "";
+    for (int i = 0; i < g_cfg.orderCount; ++i) {
+        if (i) strcat_s(order, " ");
+        strcat_s(order, kKindDefs[g_cfg.order[i]].key);
+    }
+    Log("%s: Enabled=%d First=%.2f Last=%.2f Other=%.2f LateBonus=%d LateAfter=%.0f PlayerDamage=%d Coop=%d Order=%s",
+        what, g_cfg.enabled, g_cfg.first, g_cfg.last, g_cfg.other, g_cfg.lateBonus, g_cfg.lateAfter,
+        g_cfg.playerDamage, g_cfg.coop, order);
+}
+
+bool Networked() {
+    __try {
+        return *reinterpret_cast<volatile DWORD*>(G_NetSession) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void MaybeReloadConfig() {
+    // In a networked session only Conviction.Sync may change settings (both PCs at the same time).
+    if (Networked()) return;
+    DWORD now = GetTickCount();
+    if (now - g_lastIniCheck < 1000) return;
+    g_lastIniCheck = now;
+    FILETIME t;
+    if (!IniTime(&t) || CompareFileTime(&t, &g_iniTime) == 0) return;
+    g_iniTime = t;
+    LoadConfig();
+    LogConfig("INI reloaded");
+}
+
+// Mod rules in force right now.
+bool Active() {
+    MaybeReloadConfig();
+    if (!g_cfg.enabled) return false;
+    if (Networked() && !g_cfg.coop) return false;
+    return true;
+}
+
+inline int& I32(BYTE* p, DWORD off) { return *reinterpret_cast<int*>(p + off); }
+inline DWORD& U32(BYTE* p, DWORD off) { return *reinterpret_cast<DWORD*>(p + off); }
+inline BYTE* PTR(BYTE* p, DWORD off) { return reinterpret_cast<BYTE*>(U32(p, off)); }
+
+// Class name of a polymorphic object from its MSVC RTTI ("ALaserSight@@..."), or "?".
+const char* ClassName(BYTE* obj) {
+    __try {
+        if (!obj) return "null";
+        DWORD vt = U32(obj, 0);
+        if (vt < 0x00F00000 || vt >= 0x01400000) return "?";
+        BYTE* col = reinterpret_cast<BYTE*>(*reinterpret_cast<DWORD*>(vt - 4));
+        DWORD c = reinterpret_cast<DWORD>(col);
+        if (c < 0x00F00000 || c >= 0x01400000) return "?";
+        BYTE* td = PTR(col, 0xC);
+        DWORD t = reinterpret_cast<DWORD>(td);
+        if (t < 0x00F00000 || t >= 0x01600000) return "?";
+        const char* n = reinterpret_cast<const char*>(td + 8);
+        if (n[0] != '.' || n[1] != '?' || n[2] != 'A') return "?";
+        return n + 4;  // skip ".?AV"
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return "?";
+    }
+}
+
+// "AGI_Gun_SMG_MP5@@" -> "AGI_Gun_SMG_MP5" (for the log).
+void ShortName(BYTE* obj, char* out, size_t n) {
+    strncpy_s(out, n, ClassName(obj), _TRUNCATE);
+    if (char* at = strstr(out, "@@")) *at = 0;
+}
+
+bool NameIs(const char* rtti, const char* cls) {
+    size_t n = strlen(cls);
+    return strncmp(rtti, cls, n) == 0 && rtti[n] == '@';
+}
+
+int KindOf(BYTE* obj) {
+    const char* n = ClassName(obj);
+    for (int k = 0; k < kKinds; ++k)
+        for (const char* c : kKindDefs[k].cls)
+            if (c && NameIs(n, c)) return k;
+    return -1;
+}
+
+// A guard: an AI pawn that is not a player.
+bool IsGuard(BYTE* p) {
+    __try {
+        return p && (U32(p, A_Flags64) & 0x100000) == 0 && (U32(p, A_Flags68) & 0x14000) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int AttachedCount(BYTE* w) {
+    __try {
+        int n = I32(w, W_UpgradeCount);
+        if (n <= 0 || n > 64) return 0;
+        DWORD* arr = reinterpret_cast<DWORD*>(PTR(w, W_Upgrades));
+        if (!arr) return 0;
+        int c = 0;
+        for (int i = 0; i < n; ++i)
+            if (arr[i]) ++c;
+        return c;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+bool HasKind(BYTE* w, int kind) {
+    __try {
+        int n = I32(w, W_UpgradeCount);
+        if (n <= 0 || n > 64) return false;
+        DWORD* arr = reinterpret_cast<DWORD*>(PTR(w, W_Upgrades));
+        if (!arr) return false;
+        for (int i = 0; i < n; ++i)
+            if (arr[i] && KindOf(reinterpret_cast<BYTE*>(arr[i])) == kind) return true;
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+using SpawnUpgradeFn = int(__fastcall*)(BYTE* w, void*, int index);
+const SpawnUpgradeFn SpawnUpgrade = reinterpret_cast<SpawnUpgradeFn>(FN_SpawnUpgrade);
+
+// ---------------------------------------------------------------------------------------------
+// Map name (session first; outside networked sessions the last UMDS\<map>.umd opened)
+// ---------------------------------------------------------------------------------------------
+bool g_sessionOk = false;
+CRITICAL_SECTION g_mapLock;
+char g_fileMap[64] = "";
+char g_lastMap[64] = "";
+
+bool StartsWithI(const char* s, const char* prefix) { return _strnicmp(s, prefix, strlen(prefix)) == 0; }
+
+// "..\Maps\Sparse.C01_MafiaClub.umd?opts" -> "C01_MafiaClub"
+void NormalizeMapName(const char* in, char* out, size_t n) {
+    const char* b = in;
+    for (const char* p = in; *p; ++p)
+        if (*p == '\\' || *p == '/') b = p + 1;
+    if (StartsWithI(b, "Sparse.")) b += 7;
+    strncpy_s(out, n, b, _TRUNCATE);
+    if (char* q = strchr(out, '?')) *q = 0;
+    if (char* dot = strrchr(out, '.')) *dot = 0;
+}
+
+using SessionGetIntFn = int(__fastcall*)(void* self, void*, int idx);
+using MapListFn = BYTE*(__cdecl*)();
+using MapListFindFn = BYTE*(__fastcall*)(void* self, void*, int id);
+
+bool SessionMap(char* out, size_t n) {
+    out[0] = 0;
+    if (!g_sessionOk) return false;
+    __try {
+        void* sess = *reinterpret_cast<void**>(VA_Session);
+        if (!sess) return false;
+        int id = reinterpret_cast<SessionGetIntFn>(FN_SessionGetInt)(sess, nullptr, 0);
+        BYTE* list = reinterpret_cast<MapListFn>(FN_MapList)();
+        if (!list) return false;
+        BYTE* e = reinterpret_cast<MapListFindFn>(FN_MapListFind)(list, nullptr, id);
+        if (!e) return false;
+        const char* s = *reinterpret_cast<const char**>(e + MAP_Name);
+        int len = *reinterpret_cast<int*>(e + MAP_Name + 4);
+        if (!s || len <= 1 || len > 260) return false;
+        char raw[MAX_PATH];
+        size_t i = 0;
+        for (; i + 1 < sizeof(raw) && i < static_cast<size_t>(len) && s[i]; ++i) raw[i] = s[i];
+        raw[i] = 0;
+        NormalizeMapName(raw, out, n);
+        return out[0] != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = 0;
+        return false;
+    }
+}
+
+void GetMap(char* out, size_t n) {
+    const char* src = "session";
+    if (!SessionMap(out, n)) {
+        // The file fallback is this PC's own load history: never used in a networked session.
+        out[0] = 0;
+        if (Networked()) return;
+        src = "file";
+        EnterCriticalSection(&g_mapLock);
+        strncpy_s(out, n, g_fileMap, _TRUNCATE);
+        LeaveCriticalSection(&g_mapLock);
+    }
+    if (out[0] && _stricmp(out, g_lastMap) != 0) {
+        strncpy_s(g_lastMap, out, _TRUNCATE);
+        Log("Map: %s (from %s)", out, src);
+    }
+}
+
+void OnFileOpened(const char* path) {
+    const char* slash = strrchr(path, '\\');
+    const char* slash2 = strrchr(path, '/');
+    if (slash2 > slash) slash = slash2;
+    if (!slash) return;
+    const char* name = slash + 1;
+    size_t len = strlen(name);
+    if (len < 5 || _stricmp(name + len - 4, ".umd") != 0) return;
+    {
+        char dir[MAX_PATH];
+        size_t dl = static_cast<size_t>(slash - path);
+        if (dl >= sizeof(dir)) return;
+        memcpy(dir, path, dl);
+        dir[dl] = 0;
+        const char* d = strrchr(dir, '\\');
+        const char* d2 = strrchr(dir, '/');
+        if (d2 > d) d = d2;
+        if (_stricmp(d ? d + 1 : dir, "UMDS") != 0) return;
+    }
+    char base[64];
+    size_t bl = len - 4;
+    if (bl >= sizeof(base)) return;
+    memcpy(base, name, bl);
+    base[bl] = 0;
+    const char* b = base;
+    if (StartsWithI(b, "Sparse.")) b += 7;
+    if (_stricmp(b, "Sparse") == 0 || _stricmp(b, "Conviction") == 0 || StartsWithI(b, "PEC-") ||
+        StartsWithI(b, "loc-") || _stricmp(b, "dynamicxbox") == 0)
+        return;
+    EnterCriticalSection(&g_mapLock);
+    strcpy_s(g_fileMap, b);
+    LeaveCriticalSection(&g_mapLock);
+}
+
+using CreateFileA_t = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+using CreateFileW_t = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+CreateFileA_t g_origCreateFileA = nullptr;
+CreateFileW_t g_origCreateFileW = nullptr;
+
+HANDLE WINAPI Hook_CreateFileA(LPCSTR fn, DWORD acc, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags,
+                               HANDLE tmpl) {
+    HANDLE h = g_origCreateFileA(fn, acc, share, sa, disp, flags, tmpl);
+    if (h != INVALID_HANDLE_VALUE && fn) {
+        __try {
+            OnFileOpened(fn);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return h;
+}
+
+HANDLE WINAPI Hook_CreateFileW(LPCWSTR fn, DWORD acc, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags,
+                               HANDLE tmpl) {
+    HANDLE h = g_origCreateFileW(fn, acc, share, sa, disp, flags, tmpl);
+    if (h != INVALID_HANDLE_VALUE && fn) {
+        __try {
+            char a[MAX_PATH * 2];
+            if (WideCharToMultiByte(CP_ACP, 0, fn, -1, a, sizeof(a), nullptr, nullptr) > 0) OnFileOpened(a);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return h;
+}
+
+int PatchIAT(HMODULE mod) {
+    auto base = reinterpret_cast<BYTE*>(mod);
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    auto& dirEnt = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dirEnt.VirtualAddress) return 0;
+    int patched = 0;
+    for (auto imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dirEnt.VirtualAddress); imp->Name; ++imp) {
+        const char* dll = reinterpret_cast<const char*>(base + imp->Name);
+        if (_stricmp(dll, "kernel32.dll") != 0 && _stricmp(dll, "kernelbase.dll") != 0) continue;
+        if (!imp->OriginalFirstThunk) continue;
+        auto names = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->OriginalFirstThunk);
+        auto funcs = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
+        for (; names->u1.AddressOfData; ++names, ++funcs) {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+            auto ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
+            void* repl = nullptr;
+            if (strcmp(reinterpret_cast<char*>(ibn->Name), "CreateFileA") == 0) {
+                if (!g_origCreateFileA) g_origCreateFileA = reinterpret_cast<CreateFileA_t>(funcs->u1.Function);
+                repl = reinterpret_cast<void*>(&Hook_CreateFileA);
+            } else if (strcmp(reinterpret_cast<char*>(ibn->Name), "CreateFileW") == 0) {
+                if (!g_origCreateFileW) g_origCreateFileW = reinterpret_cast<CreateFileW_t>(funcs->u1.Function);
+                repl = reinterpret_cast<void*>(&Hook_CreateFileW);
+            }
+            if (!repl || reinterpret_cast<void*>(funcs->u1.Function) == repl) continue;
+            DWORD old;
+            if (VirtualProtect(&funcs->u1.Function, sizeof(void*), PAGE_READWRITE, &old)) {
+                funcs->u1.Function = reinterpret_cast<ULONG_PTR>(repl);
+                VirtualProtect(&funcs->u1.Function, sizeof(void*), old, &old);
+                ++patched;
+            }
+        }
+    }
+    return patched;
+}
+
+void InstallFileHooks() {
+    // Chain to whatever the import tables already hold (another plugin's hook), not straight to kernel32.
+    const char* mods[] = {nullptr, "Lead3DEngine.dll", "Lead3DOffline.dll", "LeadD3DRender.dll", "LeadD3DRenderR.dll"};
+    for (const char* m : mods)
+        if (HMODULE h = m ? GetModuleHandleA(m) : GetModuleHandleA(nullptr)) PatchIAT(h);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (!g_origCreateFileA) g_origCreateFileA = reinterpret_cast<CreateFileA_t>(GetProcAddress(k32, "CreateFileA"));
+    if (!g_origCreateFileW) g_origCreateFileW = reinterpret_cast<CreateFileW_t>(GetProcAddress(k32, "CreateFileW"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Progression
+// ---------------------------------------------------------------------------------------------
+// Campaign progress of a map, 0..1, or -1 for maps outside the two campaigns.
+float MapProgress(const char* m) {
+    auto digits = [](const char* s) { return s[0] >= '0' && s[0] <= '9' && s[1] >= '0' && s[1] <= '9' && s[2] == '_'; };
+    if (digits(m)) {  // story 01..11
+        int n = (m[0] - '0') * 10 + (m[1] - '0');
+        if (n >= 1 && n <= 11) return (n - 1) / 10.0f;
+    }
+    if ((m[0] == 'C' || m[0] == 'c') && digits(m + 1)) {  // co-op story C01..C05
+        int n = (m[1] - '0') * 10 + (m[2] - '0');
+        if (n >= 1 && n <= 5) return (n - 1) / 4.0f;
+    }
+    return -1.0f;
+}
+
+DWORD Mix(DWORD h) {
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return h;
+}
+
+DWORD HashStr(const char* s) {
+    DWORD h = 2166136261u;
+    for (; *s; ++s) h = (h ^ static_cast<BYTE>(*s | 0x20)) * 16777619u;
+    return h;
+}
+
+// Guard gives this level, in sim order. A new level or a checkpoint load sets level time back,
+// which both co-op PCs see at the same give.
+DWORD g_guardGives = 0;
+float g_lastGiveTime = -1.0f;
+
+bool LevelTime(BYTE* pawn, float* now) {
+    __try {
+        BYTE* li = pawn ? PTR(pawn, A_Level) : nullptr;
+        if (!li) return false;
+        *now = *reinterpret_cast<float*>(li + LI_TimeSeconds);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void UpgradeGuardGun(BYTE* w, BYTE* guard) {
+    float now = 0.0f;
+    if (!LevelTime(guard, &now)) return;
+    if (now < g_lastGiveTime) g_guardGives = 0;
+    g_lastGiveTime = now;
+    DWORD index = g_guardGives++;
+
+    char map[64];
+    GetMap(map, sizeof(map));
+    float p = MapProgress(map);
+    float target = p < 0.0f ? g_cfg.other : g_cfg.first + (g_cfg.last - g_cfg.first) * p;
+    int t100 = static_cast<int>(lroundf(target * 100.0f));
+    bool late = g_cfg.lateBonus > 0 && now >= g_cfg.lateAfter;
+    if (late) t100 += g_cfg.lateBonus * 100;
+    DWORD roll = Mix(HashStr(map) ^ (index * 0x9E3779B9u)) % 100;
+    int want = t100 / 100 + (static_cast<int>(roll) < t100 % 100 ? 1 : 0);
+    if (want <= 0) return;
+
+    char added[160] = "";
+    int got = 0;
+    __try {
+        int n = I32(w, W_SupportedCount);
+        BYTE* sup = PTR(w, W_Supported);
+        if (n <= 0 || n > 64 || !sup) return;
+        for (int o = 0; o < g_cfg.orderCount && got < want; ++o) {
+            int kind = g_cfg.order[o];
+            if (HasKind(w, kind)) continue;
+            for (int i = 0; i < n; ++i) {
+                BYTE* cls = PTR(sup, 4 * i);
+                if (!cls || KindOf(PTR(cls, CLS_Default)) != kind) continue;
+                if (!SpawnUpgrade(w, nullptr, i)) continue;
+                ++got;
+                if (added[0]) strcat_s(added, ", ");
+                char nm[64];
+                strncpy_s(nm, ClassName(PTR(cls, CLS_Default)) + 1, _TRUNCATE);  // drop the leading 'A'
+                if (char* at = strstr(nm, "@@")) *at = 0;
+                strcat_s(added, nm);
+                break;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("exception while upgrading a guard's gun %p", w);
+        return;
+    }
+    if (g_cfg.log) {
+        char gun[64];
+        ShortName(w, gun, sizeof(gun));
+        Log("guard #%lu %s (t=%.0f%s): %d of %d -> %s", index, gun, now, late ? ", late" : "", got, want,
+            got ? added : "none supported");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hooks
+// ---------------------------------------------------------------------------------------------
+using GiveToFn = void(__fastcall*)(BYTE* w, void*, BYTE* pawn);
+GiveToFn g_origGiveTo = nullptr;
+BYTE g_tramp[16];
+
+int g_otherLogged = 0;
+
+// First few gives to owners that are neither players nor guards (to check the guard test in the log).
+void LogOtherOwner(BYTE* w, BYTE* owner) {
+    if (!g_cfg.log || g_otherLogged >= 10 || !owner) return;
+    __try {
+        if (U32(owner, A_Flags64) & 0x100000) return;
+        ++g_otherLogged;
+        char gun[64], who[64];
+        ShortName(w, gun, sizeof(gun));
+        ShortName(owner, who, sizeof(who));
+        Log("not a guard: %s given to %s (+0x64 %08lX, +0x68 %08lX)", gun, who, U32(owner, A_Flags64),
+            U32(owner, A_Flags68));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall Hook_GiveTo(BYTE* w, void*, BYTE* pawn) {
+    g_origGiveTo(w, nullptr, pawn);
+    __try {
+        BYTE* owner = PTR(w, W_Owner);
+        if (!IsGuard(owner)) {
+            LogOtherOwner(w, owner);
+            return;
+        }
+        if (AttachedCount(w) != 0) return;
+        if (!Active()) return;
+        UpgradeGuardGun(w, owner);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Does this AI-shot bullet use the player's damage formula?
+bool __cdecl UsePlayerDamage(BYTE* w) {
+    if (!g_cfg.playerDamage || !Active()) return false;
+    __try {
+        return IsGuard(PTR(w, W_Owner));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Replaces "jne 0x53E697" at 0x53E5D0 (flags from "test [owner+0x68], 0x14000").
+__declspec(naked) void Stub_DamagePath() {
+    __asm {
+        jz player           // not an AI shooter: retail player path
+        pushad
+        push ebx            // the weapon
+        call UsePlayerDamage
+        add esp, 4
+        test al, al
+        popad               // leaves the flags alone
+        jnz player
+        push 0x0053E697     // NPC table
+        ret
+    player:
+        push 0x0053E5D6     // player formula
+        ret
+    }
+}
+
+// GiveTo entry: move the prologue to a trampoline, or chain onto another module's jmp there.
+bool HookGiveTo() {
+    BYTE* at = reinterpret_cast<BYTE*>(FN_GiveTo);
+    BYTE jmp[7] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
+    *reinterpret_cast<DWORD*>(jmp + 1) = reinterpret_cast<DWORD>(&Hook_GiveTo) - (FN_GiveTo + 5);
+    if (memcmp(at, kGivePrologue, sizeof(kGivePrologue)) == 0) {
+        DWORD old;
+        if (!VirtualProtect(g_tramp, sizeof(g_tramp), PAGE_EXECUTE_READWRITE, &old)) return false;
+        memcpy(g_tramp, kGivePrologue, 7);
+        g_tramp[7] = 0xE9;
+        *reinterpret_cast<DWORD*>(g_tramp + 8) = FN_GiveToBody - (reinterpret_cast<DWORD>(g_tramp) + 12);
+        FlushInstructionCache(GetCurrentProcess(), g_tramp, sizeof(g_tramp));
+        g_origGiveTo = reinterpret_cast<GiveToFn>(reinterpret_cast<void*>(g_tramp));
+        return WriteCode(FN_GiveTo, jmp, 7);
+    }
+    if (at[0] == 0xE9) {
+        g_origGiveTo = reinterpret_cast<GiveToFn>(FN_GiveTo + 5 + *reinterpret_cast<DWORD*>(at + 1));
+        Log("GiveTo already hooked by another module: chaining to %p", g_origGiveTo);
+        return WriteCode(FN_GiveTo, jmp, 5);
+    }
+    Log("GiveTo prologue does not match");
+    return false;
+}
+
+bool Install() {
+    bool ok = true;
+    for (const Sig& s : kSigs)
+        if (!CheckBytes(s.va, s.hex)) {
+            Log("Signature mismatch at %08lX (%s)", s.va, s.what);
+            if (s.va == FN_SessionGetInt || s.va == FN_MapList || s.va == FN_MapListFind) continue;
+            ok = false;
+        }
+    g_sessionOk = true;
+    for (const Sig& s : kSigs)
+        if (s.va == FN_SessionGetInt || s.va == FN_MapList || s.va == FN_MapListFind)
+            g_sessionOk &= CheckBytes(s.va, s.hex);
+    g_sessionOk &= CheckBytes(0x007C5C25, "8B 0D B8 DF 42 01");
+    if (!ok) return false;
+    if (!HookGiveTo()) return false;
+    BYTE jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
+    *reinterpret_cast<DWORD*>(jmp + 1) = reinterpret_cast<DWORD>(&Stub_DamagePath) - (JNE_NpcDamage + 5);
+    if (!WriteCode(JNE_NpcDamage, jmp, sizeof(jmp))) Log("NPC damage path not patched: PlayerDamage is off");
+    return true;
+}
+
+}  // namespace
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+    if (reason != DLL_PROCESS_ATTACH) return TRUE;
+    DisableThreadLibraryCalls(module);
+
+    if (!IsGameProcess()) return TRUE;
+
+    GetModuleFileNameA(module, g_dir, MAX_PATH);
+    if (char* slash = strrchr(g_dir, '\\')) *slash = '\0';
+    snprintf(g_ini, sizeof(g_ini), "%s\\ConvictionEnemyUpgrades.ini", g_dir);
+    LoadConfig();
+    IniTime(&g_iniTime);
+    if (g_cfg.log) g_log = OpenLog(g_dir, "ConvictionEnemyUpgrades");
+    LogConfig("ConvictionEnemyUpgrades 1 loaded");
+    InitializeCriticalSection(&g_mapLock);
+    if (!Install()) {
+        Log("Unsupported game build; nothing was changed");
+        return TRUE;
+    }
+    InstallFileHooks();
+    Log("Hooks installed (GiveTo %08lX, damage path %08lX, map from session=%d)", FN_GiveTo, JNE_NpcDamage,
+        g_sessionOk);
+    return TRUE;
+}
+
+// Re-reads this mod's INI and applies every setting that can change while the game runs.
+// Called by Conviction.Sync on the game thread, outside a running co-op match. Returns 1.
+// Every setting is read at use time, so a reload is just LoadConfig.
+extern "C" __declspec(dllexport) int __cdecl ConvictionReload() {
+    if (!g_ini[0]) return 1;  // not loaded into the game
+    LoadConfig();
+    IniTime(&g_iniTime);
+    LogConfig("Settings reloaded (Conviction.Sync)");
+    return 1;
+}
