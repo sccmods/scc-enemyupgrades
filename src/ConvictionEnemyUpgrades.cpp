@@ -548,12 +548,13 @@ DWORD HashStr(const char* s) {
 
 // Guard guns already handled this level, by the serial the game gives every gun at begin-play
 // (weapon +0xE18, from a counter in the game info: the same on both co-op PCs). Equip runs again on
-// draws and swaps; a handled gun is never rolled again. A new level or a checkpoint load sets level
-// time back, which empties the list (both co-op PCs at the same equip).
+// draws and swaps; a handled gun is never rolled again. Serials restart every map (the counter is
+// [LevelInfo+0x7FC]+0x418, 0x5427CD), so a map load (scc::LevelGen), another LevelInfo or level time
+// going back (checkpoint load) empties the list, on both co-op PCs at the same equip.
 constexpr int kMaxDone = 1024;
 DWORD g_done[kMaxDone] = {};
 int g_doneCount = 0, g_doneNext = 0;
-float g_lastEquipTime = -1.0f;
+scc::LevelWatch g_doneLevel;
 
 bool Handled(DWORD serial) {
     for (int i = 0; i < g_doneCount; ++i)
@@ -567,10 +568,11 @@ void MarkHandled(DWORD serial) {
     if (g_doneCount < kMaxDone) ++g_doneCount;
 }
 
-bool LevelTime(BYTE* pawn, float* now) {
+bool LevelTime(BYTE* pawn, BYTE** level, float* now) {
     __try {
         BYTE* li = pawn ? PTR(pawn, A_Level) : nullptr;
         if (!li) return false;
+        *level = li;
         *now = *reinterpret_cast<float*>(li + LI_TimeSeconds);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -580,9 +582,9 @@ bool LevelTime(BYTE* pawn, float* now) {
 
 void UpgradeGuardGun(BYTE* w, BYTE* guard) {
     float now = 0.0f;
-    if (!LevelTime(guard, &now)) return;
-    if (now < g_lastEquipTime) g_doneCount = g_doneNext = 0;
-    g_lastEquipTime = now;
+    BYTE* li = nullptr;
+    if (!LevelTime(guard, &li, &now)) return;
+    if (g_doneLevel.Changed(li, now)) g_doneCount = g_doneNext = 0;
     DWORD serial = 0;
     __try {
         serial = U32(w, W_Serial);
@@ -791,6 +793,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         return TRUE;
     }
     InstallFileHooks();
+    if (!scc::InstallLevelGen()) Log("Map load counter not hooked; handled guns reset on LevelInfo or level time only");
     Log("Hooks installed (equip %08lX, damage path %08lX, map from session=%d)", FN_Equip, JNE_NpcDamage,
         g_sessionOk);
     return TRUE;
