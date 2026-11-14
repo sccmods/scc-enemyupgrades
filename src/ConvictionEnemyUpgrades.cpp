@@ -104,22 +104,27 @@ const Sig kSigs[] = {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Attachment kinds (RTTI class names of the upgrade default objects)
+// Attachment kinds, by the upgrade type byte (+0x7DC) of an upgrade object or a class's default
+// object (class +0x1C0), as the bench reads it. Types from a live scan: 1 reflex / pistol reflex,
+// 2 extended magazine, 4 suppressor, 5 stock, 6 scope 2x, 7 scope 4x, 8 hollow point, 9 match
+// grade; 3 (laser) by elimination.
 // ---------------------------------------------------------------------------------------------
 enum Kind { kLaser, kAmmo, kMagazine, kReflex, kStock, kScope, kSuppressor, kKinds };
 struct KindDef {
-    const char* key;      // name in [Upgrades] Order
-    const char* cls[2];   // RTTI names (".?AV" stripped, before "@@")
+    const char* key;   // name in [Upgrades] Order
+    BYTE type[2];      // upgrade type bytes (0 = unused)
+    const char* name[2];
 };
 const KindDef kKindDefs[kKinds] = {
-    {"Laser", {"ALaserSight", nullptr}},
-    {"Ammo", {"AHollowPointAmmo", "AMatchGradeAmmo"}},
-    {"Magazine", {"AExtendedMagazine", nullptr}},
-    {"Reflex", {"AReflexSight", "APistolReflexSight"}},
-    {"Stock", {"AGunStock", nullptr}},
-    {"Scope", {"AScope2X", "AScope4X"}},
-    {"Suppressor", {"ASuppressor", nullptr}},
+    {"Laser", {3, 0}, {"LaserSight", nullptr}},
+    {"Ammo", {8, 9}, {"HollowPointAmmo", "MatchGradeAmmo"}},
+    {"Magazine", {2, 0}, {"ExtendedMagazine", nullptr}},
+    {"Reflex", {1, 0}, {"ReflexSight", nullptr}},
+    {"Stock", {5, 0}, {"GunStock", nullptr}},
+    {"Scope", {6, 7}, {"Scope2X", "Scope4X"}},
+    {"Suppressor", {4, 0}, {"Suppressor", nullptr}},
 };
+constexpr DWORD UP_Type = 0x7DC;
 
 // ---------------------------------------------------------------------------------------------
 // Config / log
@@ -244,16 +249,21 @@ void ShortName(BYTE* obj, char* out, size_t n) {
     if (char* at = strstr(out, "@@")) *at = 0;
 }
 
-bool NameIs(const char* rtti, const char* cls) {
-    size_t n = strlen(cls);
-    return strncmp(rtti, cls, n) == 0 && rtti[n] == '@';
-}
-
-int KindOf(BYTE* obj) {
-    const char* n = ClassName(obj);
+// Kind of an upgrade object (or default object); *name gets its upgrade's name.
+int KindOf(BYTE* obj, const char** name = nullptr) {
+    if (!obj) return -1;
+    BYTE t = 0;
+    __try {
+        t = obj[UP_Type];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
     for (int k = 0; k < kKinds; ++k)
-        for (const char* c : kKindDefs[k].cls)
-            if (c && NameIs(n, c)) return k;
+        for (int j = 0; j < 2; ++j)
+            if (t && kKindDefs[k].type[j] == t) {
+                if (name) *name = kKindDefs[k].name[j];
+                return k;
+            }
     return -1;
 }
 
@@ -362,6 +372,18 @@ bool SessionMap(char* out, size_t n) {
     }
 }
 
+// Session game mode (idx 3): 0 story, 1 Hunter, 2 co-op story, 3 Last Stand, 4 Face-Off,
+// 5 Infiltration; -1 without a session.
+int GameMode() {
+    if (!g_sessionOk) return -1;
+    __try {
+        void* sess = *reinterpret_cast<void**>(VA_Session);
+        return sess ? reinterpret_cast<SessionGetIntFn>(FN_SessionGetInt)(sess, nullptr, 3) : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
 void GetMap(char* out, size_t n) {
     const char* src = "session";
     if (!SessionMap(out, n)) {
@@ -375,7 +397,7 @@ void GetMap(char* out, size_t n) {
     }
     if (out[0] && _stricmp(out, g_lastMap) != 0) {
         strncpy_s(g_lastMap, out, _TRUNCATE);
-        Log("Map: %s (from %s)", out, src);
+        Log("Map: %s (from %s, mode %d)", out, src, GameMode());
     }
 }
 
@@ -570,7 +592,9 @@ void UpgradeGuardGun(BYTE* w, BYTE* guard) {
 
     char map[64];
     GetMap(map, sizeof(map));
-    float p = MapProgress(map);
+    int mode = GameMode();
+    // The C01..C05 maps also host Deniable Ops: only the story modes ramp.
+    float p = mode == 0 || mode == 2 || mode == -1 ? MapProgress(map) : -1.0f;
     float target = p < 0.0f ? g_cfg.other : g_cfg.first + (g_cfg.last - g_cfg.first) * p;
     int t100 = static_cast<int>(lroundf(target * 100.0f));
     bool late = g_cfg.lateBonus > 0 && now >= g_cfg.lateAfter;
@@ -601,13 +625,11 @@ void UpgradeGuardGun(BYTE* w, BYTE* guard) {
             if (HasKind(w, kind)) continue;  // one per kind: never two sights or two ammo types
             for (int i = 0; i < n; ++i) {
                 BYTE* cls = PTR(sup, 4 * i);
-                if (!cls || slots[i] || KindOf(PTR(cls, CLS_Default)) != kind) continue;
+                const char* nm = "?";
+                if (!cls || slots[i] || KindOf(PTR(cls, CLS_Default), &nm) != kind) continue;
                 if (!SpawnUpgrade(w, nullptr, i) || !slots[i]) continue;
                 ++got;
                 if (added[0]) strcat_s(added, ", ");
-                char nm[64];
-                strncpy_s(nm, ClassName(PTR(cls, CLS_Default)) + 1, _TRUNCATE);  // drop the leading 'A'
-                if (char* at = strstr(nm, "@@")) *at = 0;
                 strcat_s(added, nm);
                 break;
             }
