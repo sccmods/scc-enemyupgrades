@@ -94,9 +94,9 @@ const Sig kSigs[] = {
     {0x0055D637, "6A 00 FF 74 24 18 8B F1 FF 74 24 18 53 E8 7F FD FF FF", "equip body (-> 0x55D3C8)"},
     {0x005427DD, "8B 08 8D 51 01 89 10 8A 46 44 33 DB 3C 02 89 8E 18 0E 00 00", "weapon serial at begin-play"},
     {FN_SpawnUpgrade, "55 8B EC 8B 45 08 83 EC 0C 53 8B D9 8B 8B 94 0D", "spawn upgrade at index"},
-    {0x0053ECC8, "8B CB E8 3B FF FF FF EB 02 33 C0", "spawn upgrade: attach call"},
+    {0x0053ECC8, "8B CB E8 ?? ?? ?? ?? EB 02 33 C0", "spawn upgrade: attach call"},
     {0x0053EC0A, "56 8B 74 24 08 57 56 8B F9 E8 5A EA FF FF 83 F8 FF", "attach upgrade"},
-    {0x0053E5CA, "8B 43 7C 85 78 68 0F 85 C1 00 00 00 E8 0A F4 FF FF", "NPC shooter test"},
+    {0x0053E5CA, "8B 43 7C 85 78 68 ?? ?? ?? ?? ?? ?? E8 0A F4 FF FF", "NPC shooter test"},
     {0x0053E697, "FF 75 0C 05 94 00 00 00 50 E8 BA F2 EE FF", "NPC damage table path"},
     {FN_SessionGetInt, "8B 41 28 85 C0 74 18 8B 40 5C 8B 4C 24 04", "Session::GetInt"},
     {FN_MapList, "83 3D 40 EC 41 01 00 75 37", "map list singleton"},
@@ -312,12 +312,13 @@ constexpr DWORD CALL_Attach = 0x0053ECCA;       // in 0x53EC45: E8 -> 0x53EC0A(s
 
 // 0x53EC45 passes SpawnActor's result straight to the attach, which reads it (+0x24) unchecked: a
 // failed spawn would crash. Retail never checks; this guards the player's path as well.
+DWORD g_nextAttach = FN_Attach;  // the original, or another module's hook already on the call
 int __fastcall Hook_Attach(BYTE* w, void*, BYTE* upgrade) {
     if (!upgrade) {
         Log("attachment spawn failed on %p: skipped", w);
         return 0;
     }
-    return reinterpret_cast<AttachFn>(FN_Attach)(w, nullptr, upgrade);
+    return reinterpret_cast<AttachFn>(g_nextAttach)(w, nullptr, upgrade);
 }
 const SpawnUpgradeFn SpawnUpgrade = reinterpret_cast<SpawnUpgradeFn>(FN_SpawnUpgrade);
 
@@ -504,6 +505,7 @@ int PatchIAT(HMODULE mod) {
 
 void InstallFileHooks() {
     // Chain to whatever the import tables already hold (another plugin's hook), not straight to kernel32.
+    scc::PatchLock lock;
     const char* mods[] = {nullptr, "Lead3DEngine.dll", "Lead3DOffline.dll", "LeadD3DRender.dll", "LeadD3DRenderR.dll"};
     for (const char* m : mods)
         if (HMODULE h = m ? GetModuleHandleA(m) : GetModuleHandleA(nullptr)) PatchIAT(h);
@@ -699,16 +701,20 @@ __declspec(naked) void Stub_DamagePath() {
     }
 }
 
-bool RedirectCall(DWORD at, DWORD expectTarget, void* to) {
+// Points the call at `at` to `to`; whatever it called before goes into *next (chained, any load
+// order). Caller holds PatchLock.
+bool ChainCall5(DWORD at, void* to, DWORD* next) {
     if (*reinterpret_cast<BYTE*>(at) != 0xE8) return false;
     DWORD target = at + 5 + *reinterpret_cast<DWORD*>(at + 1);
-    if (target != expectTarget) return false;
+    if (target == reinterpret_cast<DWORD>(to)) return true;
+    *next = target;
     BYTE code[5] = {0xE8};
     *reinterpret_cast<DWORD*>(code + 1) = reinterpret_cast<DWORD>(to) - (at + 5);
-    return WriteCode(at, code, 5);
+    return scc::WriteCodeAtomic(at, code, 5);
 }
 
 // Equip entry: move the 6-byte prologue to a trampoline, or chain onto another module's jmp there.
+// Caller holds PatchLock.
 bool HookEquip() {
     BYTE* at = reinterpret_cast<BYTE*>(FN_Equip);
     BYTE jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
@@ -721,12 +727,13 @@ bool HookEquip() {
         *reinterpret_cast<DWORD*>(g_tramp + 7) = FN_EquipBody - (reinterpret_cast<DWORD>(g_tramp) + 11);
         FlushInstructionCache(GetCurrentProcess(), g_tramp, sizeof(g_tramp));
         g_origEquip = reinterpret_cast<EquipFn>(reinterpret_cast<void*>(g_tramp));
-        return WriteCode(FN_Equip, jmp, sizeof(jmp));
+        return scc::WriteCodeAtomic(FN_Equip, jmp, sizeof(jmp));
     }
     if (at[0] == 0xE9) {
+        if (FN_Equip + 5 + *reinterpret_cast<DWORD*>(at + 1) == reinterpret_cast<DWORD>(&Hook_Equip)) return true;
         g_origEquip = reinterpret_cast<EquipFn>(FN_Equip + 5 + *reinterpret_cast<DWORD*>(at + 1));
         Log("Equip already hooked by another module: chaining to %p", g_origEquip);
-        return WriteCode(FN_Equip, jmp, 5);
+        return scc::WriteCodeAtomic(FN_Equip, jmp, 5);
     }
     Log("Equip prologue does not match");
     return false;
@@ -746,14 +753,20 @@ bool Install() {
             g_sessionOk &= CheckBytes(s.va, s.hex);
     g_sessionOk &= CheckBytes(0x007C5C25, "8B 0D B8 DF 42 01");
     if (!ok) return false;
-    if (!HookEquip()) return false;
-    if (!RedirectCall(CALL_Attach, FN_Attach, reinterpret_cast<void*>(&Hook_Attach))) {
-        Log("Attach call at %08lX already changed: guards' guns left alone", CALL_Attach);
+    scc::PatchLock lock;  // check and write each shared site in one go
+    if (!ChainCall5(CALL_Attach, reinterpret_cast<void*>(&Hook_Attach), &g_nextAttach)) {
+        Log("Attach call at %08lX is not a call: guards' guns left alone", CALL_Attach);
         return false;
+    }
+    if (g_nextAttach != FN_Attach) Log("Attach call already hooked by another module: chaining to %08lX", g_nextAttach);
+    if (!HookEquip()) return false;
+    if (!CheckBytes(JNE_NpcDamage, "0F 85 C1 00 00 00")) {
+        Log("NPC damage test at %08lX changed by another module: PlayerDamage is off", JNE_NpcDamage);
+        return true;
     }
     BYTE jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
     *reinterpret_cast<DWORD*>(jmp + 1) = reinterpret_cast<DWORD>(&Stub_DamagePath) - (JNE_NpcDamage + 5);
-    if (!WriteCode(JNE_NpcDamage, jmp, sizeof(jmp))) Log("NPC damage path not patched: PlayerDamage is off");
+    if (!scc::WriteCodeAtomic(JNE_NpcDamage, jmp, sizeof(jmp))) Log("NPC damage path not patched: PlayerDamage is off");
     return true;
 }
 
