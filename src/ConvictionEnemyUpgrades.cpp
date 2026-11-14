@@ -3,7 +3,7 @@
 // Guards' guns get weapon attachments, more of them the further you are in the campaign. In retail only
 // the player's guns ever get attachments: GiveTo applies the P.E.C. profile for a player owner and does
 // nothing for an NPC. With this plugin:
-//   - Every gun the game gives a guard gets N attachments from its own supported list (weapontuning.ini
+//   - Every gun a guard is equipped with gets N attachments from its own supported list (weapontuning.ini
 //     m_SupportedUpgrades), picked in the INI's Order. N goes from FirstMission (story map 01) to
 //     LastMission (map 11); co-op story maps C01..C05 ramp the same way; other maps use OtherMaps. The
 //     fraction gives the chance of one more (1.4 = 60 % get 1, 40 % get 2).
@@ -16,8 +16,12 @@
 //   - A gun taken off a guard keeps the guard's attachments (GiveTo reattaches existing instances).
 //
 // How the game does it (Conviction_game.exe, image base 0x400000; thiscall, ecx = the weapon):
-//   0x53F53C  ABasicWeapon::GiveTo(pawn), ret 4. Entry hooked (7-byte prologue moved to a trampoline,
-//             or chained onto another module's jmp). The guard's gun is upgraded after the original.
+//   0x55D631  AEPawn equip(item, attach, bone), ret 0xC: 0x55D3C8 sets the item's owner and attaches it,
+//             then a weapon becomes the pawn's current one (+0x664). Guards get their guns here (from
+//             0x4BFEC1 and 0x4D978E); GiveTo 0x53F53C is only used for players. Entry hooked (6-byte
+//             prologue moved to a trampoline, or chained onto another module's jmp); the gun is
+//             upgraded after the original, once per gun (serial +0xE18, set at begin-play 0x5427C4).
+//   0x5427C4  Weapon begin-play: serial, then vtable +0x72C 0x5413D2 sizes the slot array to the list.
 //   0x53EC45  Spawn the supported upgrade at index (level +0x134 vtable +0xA4) and attach it (0x53EC0A:
 //             slot +0xDA0, mesh 0x53D6AD, upgrade vtable +0x6CC on-attach). Returns 0 if not attached.
 //   +0xD90/+0xD94 supported upgrade classes; class +0x1C0 = default object (its RTTI name = the class).
@@ -29,8 +33,7 @@
 //
 // Co-op / online: attachments change damage, so in a networked session the plugin is off unless
 // [Upgrades] Coop=1 (Conviction.Sync gives the guest the host's settings). Every choice comes from the
-// simulation: the session's map name, the order of guard gives in the level and level time (LevelInfo
-// TimeSeconds); never the PC clock or RNG. Its own INI watcher is off while networked.
+// simulation: the session's map name, each gun's serial and level time (LevelInfo TimeSeconds); never the PC clock or RNG. Its own INI watcher is off while networked.
 //
 // Every address is checked against its expected bytes first; on any mismatch nothing is patched.
 
@@ -57,8 +60,8 @@ namespace {
 // ---------------------------------------------------------------------------------------------
 // Game addresses
 // ---------------------------------------------------------------------------------------------
-constexpr DWORD FN_GiveTo = 0x0053F53C;
-constexpr DWORD FN_GiveToBody = 0x0053F543;     // after the 7-byte prologue
+constexpr DWORD FN_Equip = 0x0055D631;          // AEPawn equip(item, attach, bone), ret 0xC
+constexpr DWORD FN_EquipBody = 0x0055D637;      // after the 6-byte prologue
 constexpr DWORD FN_SpawnUpgrade = 0x0053EC45;
 constexpr DWORD JNE_NpcDamage = 0x0053E5D0;    // 0F 85 -> 0x53E697 (NPC table)
 constexpr DWORD G_NetSession = 0x0142DFC4;      // != 0: networked lockstep session
@@ -69,6 +72,7 @@ constexpr DWORD FN_MapListFind = 0x008554CB;    // MapEntry* __thiscall(MapList*
 constexpr DWORD MAP_Name = 0x44;                // FString {char* data, int num, int max}
 
 constexpr DWORD W_Owner = 0x7C;
+constexpr DWORD W_Serial = 0xE18;              // set at begin-play from a game-wide counter
 constexpr DWORD W_Supported = 0xD90;
 constexpr DWORD W_SupportedCount = 0xD94;
 constexpr DWORD W_Upgrades = 0xDA0;
@@ -79,7 +83,7 @@ constexpr DWORD A_Flags68 = 0x68;               // & 0x14000: AI pawn
 constexpr DWORD A_Level = 0x130;                // actor -> LevelInfo
 constexpr DWORD LI_TimeSeconds = 0x688;         // float, level time (the same on both co-op PCs)
 
-const BYTE kGivePrologue[7] = {0x53, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x10};
+const BYTE kEquipPrologue[6] = {0x53, 0x8B, 0x5C, 0x24, 0x08, 0x56};  // push ebx; mov ebx,[esp+8]; push esi
 
 struct Sig {
     DWORD va;
@@ -87,8 +91,8 @@ struct Sig {
     const char* what;
 };
 const Sig kSigs[] = {
-    {0x0053F543, "57 8B F1 E8 ?? ?? ?? ?? BB 00 00 10 00 85 5F 64", "GiveTo body"},
-    {0x0053F587, "8B 46 7C 85 C0 74 1B 85 58 64 74 16 8B CE E8 52 F4 FF FF", "GiveTo player upgrade test"},
+    {0x0055D637, "6A 00 FF 74 24 18 8B F1 FF 74 24 18 53 E8 7F FD FF FF", "equip body (-> 0x55D3C8)"},
+    {0x005427DD, "8B 08 8D 51 01 89 10 8A 46 44 33 DB 3C 02 89 8E 18 0E 00 00", "weapon serial at begin-play"},
     {FN_SpawnUpgrade, "55 8B EC 8B 45 08 83 EC 0C 53 8B D9 8B 8B 94 0D", "spawn upgrade at index"},
     {0x0053ECC8, "8B CB E8 3B FF FF FF EB 02 33 C0", "spawn upgrade: attach call"},
     {0x0053EC0A, "56 8B 74 24 08 57 56 8B F9 E8 5A EA FF FF 83 F8 FF", "attach upgrade"},
@@ -518,10 +522,26 @@ DWORD HashStr(const char* s) {
     return h;
 }
 
-// Guard gives this level, in sim order. A new level or a checkpoint load sets level time back,
-// which both co-op PCs see at the same give.
-DWORD g_guardGives = 0;
-float g_lastGiveTime = -1.0f;
+// Guard guns already handled this level, by the serial the game gives every gun at begin-play
+// (weapon +0xE18, from a counter in the game info: the same on both co-op PCs). Equip runs again on
+// draws and swaps; a handled gun is never rolled again. A new level or a checkpoint load sets level
+// time back, which empties the list (both co-op PCs at the same equip).
+constexpr int kMaxDone = 1024;
+DWORD g_done[kMaxDone] = {};
+int g_doneCount = 0, g_doneNext = 0;
+float g_lastEquipTime = -1.0f;
+
+bool Handled(DWORD serial) {
+    for (int i = 0; i < g_doneCount; ++i)
+        if (g_done[i] == serial) return true;
+    return false;
+}
+
+void MarkHandled(DWORD serial) {
+    g_done[g_doneNext] = serial;
+    g_doneNext = (g_doneNext + 1) % kMaxDone;
+    if (g_doneCount < kMaxDone) ++g_doneCount;
+}
 
 bool LevelTime(BYTE* pawn, float* now) {
     __try {
@@ -537,9 +557,16 @@ bool LevelTime(BYTE* pawn, float* now) {
 void UpgradeGuardGun(BYTE* w, BYTE* guard) {
     float now = 0.0f;
     if (!LevelTime(guard, &now)) return;
-    if (now < g_lastGiveTime) g_guardGives = 0;
-    g_lastGiveTime = now;
-    DWORD index = g_guardGives++;
+    if (now < g_lastEquipTime) g_doneCount = g_doneNext = 0;
+    g_lastEquipTime = now;
+    DWORD serial = 0;
+    __try {
+        serial = U32(w, W_Serial);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (!serial || Handled(serial)) return;  // 0: the gun never ran begin-play (no slots either)
+    MarkHandled(serial);
 
     char map[64];
     GetMap(map, sizeof(map));
@@ -548,9 +575,12 @@ void UpgradeGuardGun(BYTE* w, BYTE* guard) {
     int t100 = static_cast<int>(lroundf(target * 100.0f));
     bool late = g_cfg.lateBonus > 0 && now >= g_cfg.lateAfter;
     if (late) t100 += g_cfg.lateBonus * 100;
-    DWORD roll = Mix(HashStr(map) ^ (index * 0x9E3779B9u)) % 100;
+    DWORD roll = Mix(HashStr(map) ^ (serial * 0x9E3779B9u)) % 100;
     int want = t100 / 100 + (static_cast<int>(roll) < t100 % 100 ? 1 : 0);
-    if (want <= 0) return;
+    if (want <= 0) {
+        if (g_cfg.log) Log("guard gun #%lu (t=%.0f): none this time", serial, now);
+        return;
+    }
 
     char added[160] = "";
     int got = 0, cap = 0;
@@ -589,7 +619,7 @@ void UpgradeGuardGun(BYTE* w, BYTE* guard) {
     if (g_cfg.log) {
         char gun[64];
         ShortName(w, gun, sizeof(gun));
-        Log("guard #%lu %s (t=%.0f%s): %d of %d (gun takes %d) -> %s", index, gun, now, late ? ", late" : "",
+        Log("guard gun #%lu %s (t=%.0f%s): %d of %d (gun takes %d) -> %s", serial, gun, now, late ? ", late" : "",
             got, want, cap, skip ? skip : got ? added : "none in Order");
     }
 }
@@ -597,47 +627,32 @@ void UpgradeGuardGun(BYTE* w, BYTE* guard) {
 // ---------------------------------------------------------------------------------------------
 // Hooks
 // ---------------------------------------------------------------------------------------------
-using GiveToFn = void(__fastcall*)(BYTE* w, void*, BYTE* pawn);
-GiveToFn g_origGiveTo = nullptr;
-BYTE g_tramp[16];
-
-int g_otherLogged = 0;
-
-// First few gives to owners that are neither players nor guards (to check the guard test in the log).
-void LogOtherOwner(BYTE* w, BYTE* owner) {
-    if (!g_cfg.log || g_otherLogged >= 10 || !owner) return;
-    __try {
-        if (U32(owner, A_Flags64) & 0x100000) return;
-        ++g_otherLogged;
-        char gun[64], who[64];
-        ShortName(w, gun, sizeof(gun));
-        ShortName(owner, who, sizeof(who));
-        Log("not a guard: %s given to %s (+0x64 %08lX, +0x68 %08lX)", gun, who, U32(owner, A_Flags64),
-            U32(owner, A_Flags68));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+// A guard's own gun: an AGI_Gun_* (not a turret or a security device's weapon) whose owner is a guard.
+bool IsGuardGun(BYTE* w) {
+    return strncmp(ClassName(w), "AGI_Gun_", 8) == 0 && IsGuard(PTR(w, W_Owner));
 }
 
-void __fastcall Hook_GiveTo(BYTE* w, void*, BYTE* pawn) {
-    g_origGiveTo(w, nullptr, pawn);
+using EquipFn = int(__fastcall*)(BYTE* pawn, void*, BYTE* item, int attach, int bone);
+EquipFn g_origEquip = nullptr;
+BYTE g_tramp[16];
+
+// AEPawn equip (0x55D631, thiscall(item, attach, bone), ret 0xC): sets the item's owner, attaches it
+// and makes a weapon the pawn's current one (+0x664). Guards get their guns here, never via GiveTo.
+int __fastcall Hook_Equip(BYTE* pawn, void*, BYTE* item, int attach, int bone) {
+    int r = g_origEquip(pawn, nullptr, item, attach, bone);
     __try {
-        BYTE* owner = PTR(w, W_Owner);
-        if (!IsGuard(owner)) {
-            LogOtherOwner(w, owner);
-            return;
-        }
-        if (AttachedCount(w) != 0) return;
-        if (!Active()) return;
-        UpgradeGuardGun(w, owner);
+        if (item && IsGuard(pawn) && PTR(item, W_Owner) == pawn && IsGuardGun(item) && Active())
+            UpgradeGuardGun(item, pawn);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    return r;
 }
 
 // Does this AI-shot bullet use the player's damage formula?
 bool __cdecl UsePlayerDamage(BYTE* w) {
     if (!g_cfg.playerDamage || !Active()) return false;
     __try {
-        return IsGuard(PTR(w, W_Owner));
+        return IsGuardGun(w);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -671,27 +686,27 @@ bool RedirectCall(DWORD at, DWORD expectTarget, void* to) {
     return WriteCode(at, code, 5);
 }
 
-// GiveTo entry: move the prologue to a trampoline, or chain onto another module's jmp there.
-bool HookGiveTo() {
-    BYTE* at = reinterpret_cast<BYTE*>(FN_GiveTo);
-    BYTE jmp[7] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
-    *reinterpret_cast<DWORD*>(jmp + 1) = reinterpret_cast<DWORD>(&Hook_GiveTo) - (FN_GiveTo + 5);
-    if (memcmp(at, kGivePrologue, sizeof(kGivePrologue)) == 0) {
+// Equip entry: move the 6-byte prologue to a trampoline, or chain onto another module's jmp there.
+bool HookEquip() {
+    BYTE* at = reinterpret_cast<BYTE*>(FN_Equip);
+    BYTE jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
+    *reinterpret_cast<DWORD*>(jmp + 1) = reinterpret_cast<DWORD>(&Hook_Equip) - (FN_Equip + 5);
+    if (memcmp(at, kEquipPrologue, sizeof(kEquipPrologue)) == 0) {
         DWORD old;
         if (!VirtualProtect(g_tramp, sizeof(g_tramp), PAGE_EXECUTE_READWRITE, &old)) return false;
-        memcpy(g_tramp, kGivePrologue, 7);
-        g_tramp[7] = 0xE9;
-        *reinterpret_cast<DWORD*>(g_tramp + 8) = FN_GiveToBody - (reinterpret_cast<DWORD>(g_tramp) + 12);
+        memcpy(g_tramp, kEquipPrologue, sizeof(kEquipPrologue));
+        g_tramp[6] = 0xE9;
+        *reinterpret_cast<DWORD*>(g_tramp + 7) = FN_EquipBody - (reinterpret_cast<DWORD>(g_tramp) + 11);
         FlushInstructionCache(GetCurrentProcess(), g_tramp, sizeof(g_tramp));
-        g_origGiveTo = reinterpret_cast<GiveToFn>(reinterpret_cast<void*>(g_tramp));
-        return WriteCode(FN_GiveTo, jmp, 7);
+        g_origEquip = reinterpret_cast<EquipFn>(reinterpret_cast<void*>(g_tramp));
+        return WriteCode(FN_Equip, jmp, sizeof(jmp));
     }
     if (at[0] == 0xE9) {
-        g_origGiveTo = reinterpret_cast<GiveToFn>(FN_GiveTo + 5 + *reinterpret_cast<DWORD*>(at + 1));
-        Log("GiveTo already hooked by another module: chaining to %p", g_origGiveTo);
-        return WriteCode(FN_GiveTo, jmp, 5);
+        g_origEquip = reinterpret_cast<EquipFn>(FN_Equip + 5 + *reinterpret_cast<DWORD*>(at + 1));
+        Log("Equip already hooked by another module: chaining to %p", g_origEquip);
+        return WriteCode(FN_Equip, jmp, 5);
     }
-    Log("GiveTo prologue does not match");
+    Log("Equip prologue does not match");
     return false;
 }
 
@@ -709,7 +724,7 @@ bool Install() {
             g_sessionOk &= CheckBytes(s.va, s.hex);
     g_sessionOk &= CheckBytes(0x007C5C25, "8B 0D B8 DF 42 01");
     if (!ok) return false;
-    if (!HookGiveTo()) return false;
+    if (!HookEquip()) return false;
     if (!RedirectCall(CALL_Attach, FN_Attach, reinterpret_cast<void*>(&Hook_Attach))) {
         Log("Attach call at %08lX already changed: guards' guns left alone", CALL_Attach);
         return false;
@@ -741,7 +756,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         return TRUE;
     }
     InstallFileHooks();
-    Log("Hooks installed (GiveTo %08lX, damage path %08lX, map from session=%d)", FN_GiveTo, JNE_NpcDamage,
+    Log("Hooks installed (equip %08lX, damage path %08lX, map from session=%d)", FN_Equip, JNE_NpcDamage,
         g_sessionOk);
     return TRUE;
 }
