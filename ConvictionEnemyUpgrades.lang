@@ -13,7 +13,6 @@ da=VAGTERNES TILBEHØR
 ru=ОБВЕС У ОХРАНЫ
 uk=МОДУЛІ ОХОРОНЦІВ
 zh=守卫枪械配件
-ar=ملحقات الحراس
 
 en=Guards' guns get attachments, more of them the further you are in the campaign.
 fr=Les armes des gardes reçoivent des accessoires, de plus en plus au fil de la campagne.
@@ -27,7 +26,6 @@ da=Vagternes våben får tilbehør, mere jo længere du er i kampagnen.
 ru=Оружие охраны получает обвес, и чем дальше по кампании, тем больше.
 uk=Зброя охоронців отримує модулі, і що далі ви в кампанії, то більше.
 zh=守卫的枪械带配件，战役越往后配件越多。
-ar=تحصل أسلحة الحراس على ملحقات تزداد كلما تقدمت في الحملة.
 
 en=LIGHT
 fr=LÉGER
@@ -41,7 +39,6 @@ da=LET
 ru=ЛЕГКИЙ
 uk=ЛЕГКЕ
 zh=轻度
-ar=خفيف
 
 en=Few attachments, the game's NPC damage.
 fr=Peu d'accessoires, dégâts des PNJ d'origine.
@@ -55,7 +52,6 @@ da=Lidt tilbehør, spillets NPC-skade.
 ru=Мало обвеса, урон NPC как в игре.
 uk=Мало модулів, шкода NPC як у грі.
 zh=配件较少，NPC 伤害为游戏原版。
-ar=ملحقات قليلة، وضرر الشخصيات كما في اللعبة.
 
 en=REALISTIC
 fr=RÉALISTE
@@ -69,7 +65,6 @@ da=REALISTISK
 ru=РЕАЛИЗМ
 uk=РЕАЛІЗМ
 zh=写实
-ar=واقعي
 
 en=Kit improves through the campaign. Guards' guns hit like yours.
 fr=L'équipement s'améliore au fil de la campagne. Les armes des gardes frappent comme les vôtres.
@@ -83,7 +78,6 @@ da=Udstyret forbedres gennem kampagnen. Vagternes våben rammer som dine.
 ru=Снаряжение улучшается по ходу кампании. Оружие охраны бьет как ваше.
 uk=Спорядження покращується протягом кампанії. Зброя охоронців б’є як ваша.
 zh=装备随战役推进而提升。守卫枪械伤害与你的相同。
-ar=يتحسن العتاد خلال الحملة. وتصيب أسلحة الحراس كأسلحتك.
 
 en=HEAVY
 fr=LOURD
@@ -97,7 +91,6 @@ da=TUNG
 ru=ТЯЖЕЛЫЙ
 uk=ВАЖКЕ
 zh=重度
-ar=مدجج
 
 en=Well equipped from the first mission.
 fr=Bien équipés dès la première mission.
@@ -111,7 +104,6 @@ da=Veludrustede fra første mission.
 ru=Хорошо экипированы с первой миссии.
 uk=Добре оснащені з першої місії.
 zh=从第一个任务起就装备精良。
-ar=مجهزون جيدا منذ المهمة الأولى.
 
 en=On: guards' guns get attachments.
 fr=Activé : les armes des gardes reçoivent des accessoires.
@@ -125,7 +117,6 @@ da=Til: vagternes våben får tilbehør.
 ru=Вкл.: оружие охраны получает обвес.
 uk=Увімк.: зброя охоронців отримує модулі.
 zh=开启：守卫的枪械带配件。
-ar=عند التفعيل: تحصل أسلحة الحراس على ملحقات.
 
 en=FIRST MISSION
 fr=PREMIÈRE MISSION
@@ -139,7 +130,6 @@ da=FØRSTE MISSION
 ru=ПЕРВАЯ МИССИЯ
 uk=ПЕРША МІСІЯ
 zh=首个任务
-ar=المهمة الأولى
 
 en=NONE
 fr=AUCUN
@@ -153,7 +143,6 @@ da=INGEN
 ru=НЕТ
 uk=НЕМАЄ
 zh=无
-ar=بلا
 
 en=Attachments per guard on the first mission.
 fr=Accessoires par garde lors de la première mission.
@@ -167,7 +156,6 @@ da=Tilbehør pr. vagt på første mission.
 ru=Сколько модулей обвеса у охранника в первой миссии.
 uk=Модулів на охоронця в першій місії.
 zh=第一个任务中每名守卫的配件数。
-ar=الملحقات لكل حارس في المهمة الأولى.
 
 en=LAST MISSION
 fr=DERNIÈRE MISSION
@@ -181,7 +169,6 @@ da=SIDSTE MISSION
 ru=ПОСЛЕДНЯЯ МИССИЯ
 uk=ОСТАННЯ МІСІЯ
 zh=最终任务
-ar=المهمة الأخيرة
 
 en=Attachments per guard on the last mission.
 fr=Accessoires par garde lors de la dernière mission.
@@ -195,7 +182,6 @@ da=Tilbehør pr. vagt på sidste mission.
 ru=Сколько модулей обвеса у охранника в последней миссии.
 uk=Модулів на охоронця в останній місії.
 zh=最后一个任务中每名守卫的配件数。
-ar=الملحقات لكل حارس في المهمة الأخيرة.
 
 en=OTHER MAPS
 fr=AUTRES CARTES
@@ -209,7 +195,6 @@ da=ANDRE BANER
 ru=ДРУГИЕ КАРТЫ
 uk=ІНШІ МАПИ
 zh=其他地图
-ar=خرائط أخرى
 
 en=Attachments per guard in Deniable Ops and other maps.
 fr=Accessoires par garde en Opérations confidentielles et sur les autres cartes.
@@ -223,7 +208,6 @@ da=Tilbehør pr. vagt i Deniable Ops og på andre baner.
 ru=Сколько модулей обвеса у охранника в Deniable Ops и на других картах.
 uk=Модулів на охоронця в Deniable Ops та на інших мапах.
 zh=秘密行动及其他地图中每名守卫的配件数。
-ar=الملحقات لكل حارس في العمليات السرية والخرائط الأخرى.
 
 en=LATE ARRIVALS
 fr=RETARDATAIRES
@@ -237,7 +221,6 @@ da=SENT ANKOMNE
 ru=ПРИБЫВШИЕ ПОЗЖЕ
 uk=ПІЗНІ ПРИБУЛЬЦІ
 zh=后到守卫
-ar=الواصلون متأخرا
 
 en=Extra attachments for reinforcements and guards met later in a level.
 fr=Accessoires en plus pour les renforts et les gardes croisés plus tard dans le niveau.
@@ -251,7 +234,6 @@ da=Ekstra tilbehør til forstærkninger og vagter, du møder senere på en bane.
 ru=Дополнительный обвес у подкрепления и охранников, встреченных позже на уровне.
 uk=Додаткові модулі для підкріплень і охоронців, зустрінутих пізніше на рівні.
 zh=增援及关卡后段遇到的守卫额外获得的配件。
-ar=ملحقات إضافية للتعزيزات والحراس الذين تواجههم لاحقا في المستوى.
 
 en=LATE AFTER
 fr=RETARDATAIRE APRÈS
@@ -265,7 +247,6 @@ da=SEN ANKOMST EFTER
 ru=ПОРОГ ОПОЗДАНИЯ
 uk=ПОРІГ ЗАПІЗНЕННЯ
 zh=后到判定时间
-ar=متأخر بعد
 
 en=Level time after which a guard counts as a late arrival.
 fr=Temps de niveau après lequel un garde compte comme retardataire.
@@ -279,7 +260,6 @@ da=Tid på banen, hvorefter en vagt tæller som sent ankommet.
 ru=Время на уровне, после которого охранник считается прибывшим позже.
 uk=Час на рівні, після якого охоронець вважається пізнім прибульцем.
 zh=关卡进行到此时间后出现的守卫视为后到。
-ar=وقت المستوى الذي يعد بعده الحارس واصلا متأخرا.
 
 en=ORDER
 fr=ORDRE
@@ -293,7 +273,6 @@ da=RÆKKEFØLGE
 ru=ПОРЯДОК
 uk=ПОРЯДОК
 zh=顺序
-ar=الترتيب
 
 en=Attachments in the order guards get them.
 fr=Ordre dans lequel les gardes reçoivent les accessoires.
@@ -307,7 +286,6 @@ da=Tilbehør i den rækkefølge, vagterne får det.
 ru=Модули обвеса в том порядке, в каком их получает охрана.
 uk=Модулі в порядку, в якому їх отримують охоронці.
 zh=守卫获得配件的先后顺序。
-ar=الملحقات بالترتيب الذي يحصل عليها به الحراس.
 
 en=PLAYER GUN DAMAGE
 fr=DÉGÂTS DES ARMES DU JOUEUR
@@ -321,7 +299,6 @@ da=SKADE SOM SPILLERVÅBEN
 ru=УРОН КАК У ИГРОКА
 uk=ШКОДА ЯК У ГРАВЦЯ
 zh=玩家枪械伤害
-ar=ضرر سلاح اللاعب
 
 en=Guards' guns hit as hard as the same gun in your hands.
 fr=Les armes des gardes frappent aussi fort que la même arme entre vos mains.
@@ -335,7 +312,6 @@ da=Vagternes våben rammer lige så hårdt som samme våben i dine hænder.
 ru=Оружие охраны бьет так же сильно, как то же оружие в ваших руках.
 uk=Зброя охоронців б’є так само сильно, як така сама у ваших руках.
 zh=守卫的枪与你手中的同款枪伤害相同。
-ar=تصيب أسلحة الحراس بقوة السلاح نفسه في يديك.
 
 en=USE IN CO-OP
 fr=UTILISER EN COOP
@@ -349,7 +325,6 @@ da=BRUG I CO-OP
 ru=В КООПЕРАТИВЕ
 uk=У КООПЕРАТИВІ
 zh=合作中启用
-ar=تفعيل في التعاوني
 
 en=Use online too. Both players need the mod.
 fr=Actif aussi en ligne. Les deux joueurs doivent avoir le mod.
@@ -363,4 +338,3 @@ da=Også online. Begge spillere skal have modden.
 ru=Работает и по сети. Мод нужен обоим игрокам.
 uk=Працює і в онлайн-грі. Мод потрібен обом гравцям.
 zh=联机时也生效。双方都需安装此模组。
-ar=يعمل عبر الإنترنت أيضا. يحتاج كلا اللاعبين إلى التعديل.
