@@ -1,4 +1,5 @@
-// ConvictionEnemyUpgrades - Ultimate ASI Loader plugin for Splinter Cell: Conviction (PC, Conviction_game.exe 1.04).
+// ConvictionEnemyUpgrades - Ultimate ASI Loader plugin for Splinter Cell: Conviction (PC, Conviction_game.exe
+// retail 1.04 and the Ubisoft Connect 2015 build; addresses in comments are retail).
 //
 // Guards' guns get weapon attachments, more of them the further you are in the campaign. In retail only
 // the player's guns ever get attachments: GiveTo applies the P.E.C. profile for a player owner and does
@@ -58,17 +59,19 @@ using scc::WriteCode;
 namespace {
 
 // ---------------------------------------------------------------------------------------------
-// Game addresses
+// Game addresses: scc::VA(retail 1.04, Ubisoft Connect 2015), 0 on any other build
 // ---------------------------------------------------------------------------------------------
-constexpr DWORD FN_Equip = 0x0055D631;          // AEPawn equip(item, attach, bone), ret 0xC
-constexpr DWORD FN_EquipBody = 0x0055D637;      // after the 6-byte prologue
-constexpr DWORD FN_SpawnUpgrade = 0x0053EC45;
-constexpr DWORD JNE_NpcDamage = 0x0053E5D0;    // 0F 85 -> 0x53E697 (NPC table)
-constexpr DWORD G_NetSession = 0x0142DFC4;      // != 0: networked lockstep session
-constexpr DWORD VA_Session = 0x0142DFB8;        // Session* g_pSession
-constexpr DWORD FN_SessionGetInt = 0x00845154;  // int __thiscall Session::GetInt(int idx); 0 = map id
-constexpr DWORD FN_MapList = 0x004ED6C8;        // MapList* __cdecl() (singleton)
-constexpr DWORD FN_MapListFind = 0x008554CB;    // MapEntry* __thiscall(MapList*, int id)
+const DWORD FN_Equip = scc::VA(0x0055D631, 0x0055DCFD);          // AEPawn equip(item, attach, bone), ret 0xC
+const DWORD FN_EquipBody = scc::VA(0x0055D637, 0x0055DD03);      // after the 6-byte prologue
+const DWORD FN_SpawnUpgrade = scc::VA(0x0053EC45, 0x0053F374);
+const DWORD JNE_NpcDamage = scc::VA(0x0053E5D0, 0x0053ECFF);    // 0F 85 -> 0x53E697 (NPC table)
+DWORD g_npcDamage = scc::VA(0x0053E697, 0x0053EDC6);            // the jne's target: NPC table
+DWORD g_playerDamage = scc::VA(0x0053E5D6, 0x0053ED05);         // after the jne: player formula
+const DWORD G_NetSession = scc::VA(0x0142DFC4, 0x0142F084);      // != 0: networked lockstep session
+const DWORD VA_Session = scc::VA(0x0142DFB8, 0x0142F078);        // Session* g_pSession
+const DWORD FN_SessionGetInt = scc::VA(0x00845154, 0x00845338);  // int __thiscall Session::GetInt(int idx); 0 = map id
+const DWORD FN_MapList = scc::VA(0x004ED6C8, 0x004EDAA7);        // MapList* __cdecl() (singleton)
+const DWORD FN_MapListFind = scc::VA(0x008554CB, 0x00855770);    // MapEntry* __thiscall(MapList*, int id)
 constexpr DWORD MAP_Name = 0x44;                // FString {char* data, int num, int max}
 
 constexpr DWORD W_Owner = 0x7C;
@@ -85,23 +88,36 @@ constexpr DWORD LI_TimeSeconds = 0x688;         // float, level time (the same o
 
 const BYTE kEquipPrologue[6] = {0x53, 0x8B, 0x5C, 0x24, 0x08, 0x56};  // push ebx; mov ebx,[esp+8]; push esi
 
+// Expected bytes at each address. ubi / ubiHex: the Ubisoft Connect address, and its bytes where they
+// differ from retail (null = the same bytes).
 struct Sig {
-    DWORD va;
+    DWORD va, ubi;
     const char* hex;
+    const char* ubiHex;
     const char* what;
 };
 const Sig kSigs[] = {
-    {0x0055D637, "6A 00 FF 74 24 18 8B F1 FF 74 24 18 53 E8 7F FD FF FF", "equip body (-> 0x55D3C8)"},
-    {0x005427DD, "8B 08 8D 51 01 89 10 8A 46 44 33 DB 3C 02 89 8E 18 0E 00 00", "weapon serial at begin-play"},
-    {FN_SpawnUpgrade, "55 8B EC 8B 45 08 83 EC 0C 53 8B D9 8B 8B 94 0D", "spawn upgrade at index"},
-    {0x0053ECC8, "8B CB E8 ?? ?? ?? ?? EB 02 33 C0", "spawn upgrade: attach call"},
-    {0x0053EC0A, "56 8B 74 24 08 57 56 8B F9 E8 5A EA FF FF 83 F8 FF", "attach upgrade"},
-    {0x0053E5CA, "8B 43 7C 85 78 68 ?? ?? ?? ?? ?? ?? E8 0A F4 FF FF", "NPC shooter test"},
-    {0x0053E697, "FF 75 0C 05 94 00 00 00 50 E8 BA F2 EE FF", "NPC damage table path"},
-    {FN_SessionGetInt, "8B 41 28 85 C0 74 18 8B 40 5C 8B 4C 24 04", "Session::GetInt"},
-    {FN_MapList, "83 3D 40 EC 41 01 00 75 37", "map list singleton"},
-    {FN_MapListFind, "55 8B EC 51 53 56 8B F1 57 8B 7E 08", "map list find by id"},
+    {0x0055D637, 0x0055DD03, "6A 00 FF 74 24 18 8B F1 FF 74 24 18 53 E8 7F FD FF FF", nullptr, "equip body (-> 0x55D3C8)"},
+    {0x005427DD, 0x00542F04, "8B 08 8D 51 01 89 10 8A 46 44 33 DB 3C 02 89 8E 18 0E 00 00", nullptr,
+     "weapon serial at begin-play"},
+    {0x0053EC45, 0x0053F374, "55 8B EC 8B 45 08 83 EC 0C 53 8B D9 8B 8B 94 0D", nullptr, "spawn upgrade at index"},
+    {0x0053ECC8, 0x0053F3F7, "8B CB E8 ?? ?? ?? ?? EB 02 33 C0", nullptr, "spawn upgrade: attach call"},
+    {0x0053EC0A, 0x0053F339, "56 8B 74 24 08 57 56 8B F9 E8 5A EA FF FF 83 F8 FF", nullptr, "attach upgrade"},
+    {0x0053E5CA, 0x0053ECF9, "8B 43 7C 85 78 68 ?? ?? ?? ?? ?? ?? E8 0A F4 FF FF", nullptr, "NPC shooter test"},
+    {0x0053E697, 0x0053EDC6, "FF 75 0C 05 94 00 00 00 50 E8 BA F2 EE FF", "FF 75 0C 05 94 00 00 00 50 E8 74 F4 EE FF",
+     "NPC damage table path"},
+    // Ubisoft: a near copy follows at 0x84535C (returns another field type): checked through its call.
+    {0x00845154, 0x00845338, "8B 41 28 85 C0 74 18 8B 40 5C 8B 4C 24 04",
+     "8B 41 28 85 C0 74 18 8B 40 5C 8B 4C 24 04 8D 04 88 83 38 00 74 09 8B 08 E8 70 02 09 00", "Session::GetInt"},
+    {0x004ED6C8, 0x004EDAA7, "83 3D 40 EC 41 01 00 75 37", "83 3D 00 FD 41 01 00 75 37", "map list singleton"},
+    {0x008554CB, 0x00855770, "55 8B EC 51 53 56 8B F1 57 8B 7E 08", nullptr, "map list find by id"},
 };
+
+// The running build's address and bytes of a signature.
+DWORD SigVA(const Sig& s) { return scc::VA(s.va, s.ubi); }
+const char* SigHex(const Sig& s) {
+    return scc::GameBuild() == scc::BUILD_UBI2015 && s.ubiHex ? s.ubiHex : s.hex;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Attachment kinds, by the upgrade type byte (+0x7DC) of an upgrade object or a class's default
@@ -307,8 +323,8 @@ bool HasKind(BYTE* w, int kind) {
 
 using SpawnUpgradeFn = int(__fastcall*)(BYTE* w, void*, int index);
 using AttachFn = int(__fastcall*)(BYTE* w, void*, BYTE* upgrade);
-constexpr DWORD FN_Attach = 0x0053EC0A;
-constexpr DWORD CALL_Attach = 0x0053ECCA;       // in 0x53EC45: E8 -> 0x53EC0A(spawned actor)
+const DWORD FN_Attach = scc::VA(0x0053EC0A, 0x0053F339);
+const DWORD CALL_Attach = scc::VA(0x0053ECCA, 0x0053F3F9);       // in 0x53EC45: E8 -> 0x53EC0A(spawned actor)
 
 // 0x53EC45 passes SpawnActor's result straight to the attach, which reads it (+0x24) unchecked: a
 // failed spawn would crash. Retail never checks; this guards the player's path as well.
@@ -695,10 +711,10 @@ __declspec(naked) void Stub_DamagePath() {
         test al, al
         popad               // leaves the flags alone
         jnz player
-        push 0x0053E697     // NPC table
+        push g_npcDamage    // NPC table (0x53E697)
         ret
     player:
-        push 0x0053E5D6     // player formula
+        push g_playerDamage // player formula (0x53E5D6)
         ret
     }
 }
@@ -742,18 +758,26 @@ bool HookEquip() {
 }
 
 bool Install() {
+    if (scc::GameBuild() == scc::BUILD_UNKNOWN) {
+        Log("Conviction_game.exe build not known (neither retail 1.04 nor Ubisoft Connect 2015)");
+        return false;
+    }
     bool ok = true;
     for (const Sig& s : kSigs)
-        if (!CheckBytes(s.va, s.hex)) {
-            Log("Signature mismatch at %08lX (%s)", s.va, s.what);
-            if (s.va == FN_SessionGetInt || s.va == FN_MapList || s.va == FN_MapListFind) continue;
+        if (!CheckBytes(SigVA(s), SigHex(s))) {
+            Log("Signature mismatch at %08lX (%s)", SigVA(s), s.what);
+            if (SigVA(s) == FN_SessionGetInt || SigVA(s) == FN_MapList || SigVA(s) == FN_MapListFind) continue;
             ok = false;
         }
     g_sessionOk = true;
     for (const Sig& s : kSigs)
-        if (s.va == FN_SessionGetInt || s.va == FN_MapList || s.va == FN_MapListFind)
-            g_sessionOk &= CheckBytes(s.va, s.hex);
-    g_sessionOk &= CheckBytes(0x007C5C25, "8B 0D B8 DF 42 01");
+        if (SigVA(s) == FN_SessionGetInt || SigVA(s) == FN_MapList || SigVA(s) == FN_MapListFind)
+            g_sessionOk &= CheckBytes(SigVA(s), SigHex(s));
+    // The travel-URL builder reads g_pSession (retail 0x7C5C22).
+    if (scc::GameBuild() == scc::BUILD_UBI2015)
+        g_sessionOk &= CheckBytes(0x007C6100, "8B 0D 78 F0 42 01");
+    else
+        g_sessionOk &= CheckBytes(0x007C5C25, "8B 0D B8 DF 42 01");
     if (!ok) return false;
     scc::PatchLock lock;  // check and write each shared site in one go
     if (!ChainCall5(CALL_Attach, reinterpret_cast<void*>(&Hook_Attach), &g_nextAttach)) {
@@ -787,6 +811,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     IniTime(&g_iniTime);
     if (g_cfg.log) g_log = OpenLog(g_dir, "ConvictionEnemyUpgrades");
     LogConfig("ConvictionEnemyUpgrades 1 loaded");
+    Log("Game build: %s", scc::BuildName(scc::GameBuild()));
     InitializeCriticalSection(&g_mapLock);
     if (!Install()) {
         Log("Unsupported game build; nothing was changed");
