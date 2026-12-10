@@ -116,7 +116,7 @@ const Sig kSigs[] = {
 // The running build's address and bytes of a signature.
 DWORD SigVA(const Sig& s) { return scc::VA(s.va, s.ubi); }
 const char* SigHex(const Sig& s) {
-    return scc::GameBuild() == scc::BUILD_UBI2015 && s.ubiHex ? s.ubiHex : s.hex;
+    return scc::UbiLayout() && s.ubiHex ? s.ubiHex : s.hex;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -774,8 +774,8 @@ bool Install() {
         if (SigVA(s) == FN_SessionGetInt || SigVA(s) == FN_MapList || SigVA(s) == FN_MapListFind)
             g_sessionOk &= CheckBytes(SigVA(s), SigHex(s));
     // The travel-URL builder reads g_pSession (retail 0x7C5C22).
-    if (scc::GameBuild() == scc::BUILD_UBI2015)
-        g_sessionOk &= CheckBytes(0x007C6100, "8B 0D 78 F0 42 01");
+    if (scc::UbiLayout())
+        g_sessionOk &= CheckBytes(scc::VA(0, 0x007C6100), "8B 0D 78 F0 42 01");
     else
         g_sessionOk &= CheckBytes(0x007C5C25, "8B 0D B8 DF 42 01");
     if (!ok) return false;
